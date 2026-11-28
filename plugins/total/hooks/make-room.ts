@@ -2,7 +2,7 @@
  * The hooks Total registers to end a desktop session's Claude Code process while the app is at its limit on session processes, so the next session you open gets a process, and with it Total's figures and any other mod's display, at once.
  *
  * At that limit the app starts a newly opened session only by pausing one that has been idle a minute, and never retries one it refused, so while you switch fast the newest session would get no process and no mod would run in it.
- * A session you leave is released soon after; a Remote Control session, which the app never pauses, only once it is the one longest without a turn, since released it can't be reached from your phone until it is opened again.
+ * A session you leave is released soon after, unless Remote Control serves it, since released it couldn't be reached from your phone until it is opened again.
  * The app reopens a released session from its transcript, as it does one it paused itself.
  * Only on macOS, whose `stat -f` and `sysctl hw.memsize` its commands rely on; on Windows it does nothing.
  */
@@ -21,12 +21,6 @@ const GRACE_MS = 1_000;
 const APP_IDLE_MS = 60_000;
 
 const CHECK_MS = 2_000;
-
-// The app pauses any other session after 15 minutes idle.
-const STALE_MS = 15 * 60_000;
-
-// A stale Remote Control session waits one check for each staler one, so the stalest goes first and one that can't go holds up no other.
-const STALE_CHECK_MS = 5_000;
 
 // Work that outlives the turn that started it and ends with the process.
 const LASTING_TOOLS = new Set(["Monitor", "ScheduleWakeup", "CronCreate"]);
@@ -53,12 +47,11 @@ touch "$stamp"
 kill -TERM "$PPID"
 `;
 
-// The fields of the app's get_session and list_sessions answers this mod acts on.
+// The fields of the app's get_session answer this mod acts on.
 type SessionState = {
   sessionId: string;
   isRunning: boolean;
   remoteControlActive: boolean;
-  lastActivityAt: string;
 };
 
 export function registerMakeRoom(on: On): void {
@@ -71,28 +64,6 @@ export function registerMakeRoom(on: On): void {
     if (LASTING_TOOLS.has(e.tool) || ("run_in_background" in e && e.run_in_background === true))
       hasLastingWork = true;
     return next(e);
-  });
-
-  // Every session the app runs is non-interactive; the matcher is what lets this sit beside Total's own start hook, as a mod hooks an event once without one.
-  on("session.start", { isInteractive: false }, async ($, e, next) => {
-    const started = await next(e);
-    if (
-      (await $.env.get("CLAUDE_CODE_ENTRYPOINT")) !== "claude-desktop" ||
-      (await $.env.get("OS")) === "Windows_NT"
-    )
-      return started;
-    let fullSince: number | undefined;
-    $.clock.every(STALE_CHECK_MS, () => {
-      if (hasLastingWork) return;
-      releaseIfStale($, startedAt, fullSince).then(
-        (since) => {
-          fullSince = since;
-        },
-        (error: unknown) => $.ui.log(`Total: ${String(error)}`, { to: "debug" }),
-      );
-    });
-
-    return started;
   });
 
   on("session.attach", { surface: "desktop" }, ($, e, next) => {
@@ -141,31 +112,6 @@ async function releaseIfCrowded($: EngineInterface, isYoung: boolean): Promise<v
   await release($, sessionId, isYoung);
 }
 
-// Resolves when this session first saw the app full while it was stale on Remote Control, or undefined while either isn't so.
-async function releaseIfStale(
-  $: EngineInterface,
-  startedAt: number,
-  fullSince: number | undefined,
-): Promise<number | undefined> {
-  if (!(await isIdle($))) return undefined;
-  const self = await readSession($);
-  const now = await $.clock.now();
-  const lastActive = Date.parse(self.lastActivityAt);
-  if (self.isRunning || !self.remoteControlActive || now - lastActive < STALE_MS) return undefined;
-  if (!(await isAtLimit($))) return undefined;
-  const since = fullSince ?? now;
-  const staler = (await listSessions($)).filter(
-    (other) =>
-      other.remoteControlActive &&
-      !other.isRunning &&
-      Date.parse(other.lastActivityAt) < lastActive,
-  ).length;
-  if (now - since >= staler * STALE_CHECK_MS)
-    await release($, self.sessionId, now - startedAt < CRASH_WINDOW_MS);
-
-  return since;
-}
-
 // No surface draws the session, a phone included, and none of its subagents is at work.
 async function isIdle($: EngineInterface): Promise<boolean> {
   if ((await $.session.surfaces()).length > 0) return false;
@@ -178,24 +124,13 @@ async function release($: EngineInterface, sessionId: string, isYoung: boolean):
 }
 
 async function readSession($: EngineInterface): Promise<SessionState> {
-  return JSON.parse(await askApp($, "get_session", { session_id: "self" }));
-}
-
-// Every other session, since the default 20 can stop short of the oldest Remote Control ones.
-async function listSessions($: EngineInterface): Promise<SessionState[]> {
-  return JSON.parse(await askApp($, "list_sessions", { limit: 1000 }));
-}
-
-async function askApp(
-  $: EngineInterface,
-  tool: string,
-  args: Record<string, unknown>,
-): Promise<string> {
-  const { content, isError } = await $.mcp.call("ccd_session_mgmt", tool, args);
+  const { content, isError } = await $.mcp.call("ccd_session_mgmt", "get_session", {
+    session_id: "self",
+  });
   const text = content.find((block) => block.type === "text")?.text;
-  if (isError || text === undefined) throw new Error(`${tool} failed: ${text ?? "no text"}`);
+  if (isError || text === undefined) throw new Error(`get_session failed: ${text ?? "no text"}`);
 
-  return text;
+  return JSON.parse(text);
 }
 
 // The app's limit is max(6, RAM / 3 GiB) session processes.
