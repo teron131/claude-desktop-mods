@@ -360,6 +360,9 @@ export const register: Register = (on) => {
     );
   });
 
+  // The desktop folds Agent calls into groups of tool calls and draws a group itself, asking about none of its rows, unless a mod hooks the group; hooking it, even to pass it on, sends each row through the ToolUse hook below.
+  on("ui.render", { component: "ToolGroup", surface: "desktop" }, ($, e, next) => next(e));
+
   // The desktop gives a mod no place in its own panels, so the way to the pane sits under each subagent's Agent call.
   on("ui.render", { component: "ToolUse", surface: "desktop" }, async ($, e, next) => {
     if (e.props.tool !== "Agent") return next(e);
