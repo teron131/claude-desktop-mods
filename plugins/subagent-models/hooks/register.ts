@@ -2,7 +2,7 @@
  * Sets the default model and reasoning effort of Claude Code's built-in subagents without an agent file, which would replace the built-in prompt.
  * Each role's defaults come from this mod's settings options, stored in settings.json under `pluginConfigs`; a model or effort the main agent names on its Agent call wins over them.
  * The model is set as a subagent starts, but effort can only be set per model request, so each started subagent's id is remembered with its role's effort.
- * The remembered ids live in this module, so a reload forgets them for subagents already running; their later requests run at the effort they'd have without this mod.
+ * The remembered ids live in this module, so a reload forgets them for subagents started before it; their later requests, a resumed run's included, run at the effort they'd have without this mod.
  */
 
 import type { PluginOptions, Register } from "claude-code";
@@ -28,7 +28,8 @@ export const register: Register = (on, options) => {
   on("agent.spawn", async ($, e, next) => {
     const effortNamed = callsWithEffort.delete(e.tool_use_id);
     const role = roles.get(e.subagentType);
-    if (role === undefined) return next(e);
+    // A resume keeps what its first start settled: it comes from a SendMessage or a notification, never an Agent call, so it would read as naming no effort, and the engine refuses a new model for it.
+    if (role === undefined || e.resume !== undefined) return next(e);
     const started = await next(e.model === undefined ? { ...e, model: role.model } : e);
     if (!effortNamed && !started.deny && started.agentId !== undefined)
       effortByAgent.set(started.agentId, role.effort);
