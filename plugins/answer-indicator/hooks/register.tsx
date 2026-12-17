@@ -1,7 +1,7 @@
 /**
  * Draws an accent rail beside each final answer in the desktop transcript, past turns included, so an answer stands out from any part of it while scrolling; only the drawing changes, never the transcript.
  *
- * A drawn message carries no turn position, so answers are known by text: past ones read from the session's transcripts once per load, each later one taken as its response ends.
+ * A drawn message carries no turn position, so answers are known by text: past ones read from the session's transcripts once per load, each later one taken as its turn ends.
  */
 
 import type { EngineInterface, Register } from "claude-code";
@@ -18,6 +18,18 @@ const EMBEDDED_RIPGREP =
 const PARENT_EXECUTABLE =
   "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-Process -Id (Get-CimInstance Win32_Process -Filter ProcessId=$PID).ParentProcessId).Path";
 
+// Calls that show the answer rather than work toward it, so the text before one still belongs to the answer: a widget, with read_me loading the guide show_widget needs.
+// A file sent with SendUserFile is not one, since the text before it is a note that it is on its way ("Clean. Sending both."), and the answer follows it.
+const PRESENTING_TOOLS = new Set(["mcp__visualize__read_me", "mcp__visualize__show_widget"]);
+
+// A response's records each hold one block of its content, so three fields say what a record adds to an answer: why its response stopped, and the block's text or the tool it calls.
+// Matched apart because a long session's response records reach tens of megabytes; text only in a response's own content, since tool results' text blocks can outweigh every answer.
+const FIELDS = [
+  `"stop_reason":"[a-z_]+"`,
+  String.raw`"role":"assistant","content":\[\{"type":"text","text":"(?:[^"\\]|\\.)*"`,
+  String.raw`"content":\[\{"type":"tool_use","id":"[^"]+","name":"[^"]+"`,
+];
+
 type System = {
   home: string;
   desktopData: string;
@@ -25,12 +37,16 @@ type System = {
   ripgrep: { argv: readonly string[]; env: Record<string, string> };
 };
 
-// Whether the app's record already named the session's current transcript when the answers were read.
-type Reading = { answers: Set<string>; isLinked: boolean };
+// `follow` takes the responses that come after the read, which is made between turns, so it starts with nothing pending; `isLinked` says whether the app's record already named the session's current transcript when the answers were read.
+type Reading = { answers: Set<string>; follow: (block: Block) => void; isLinked: boolean };
 
-type TranscriptRecord = {
-  type: string;
-  message: { stop_reason: string | null; content: { text?: string }[] };
+// A main-conversation response's content block as the answer rule reads it: a call by its tool, any other block by its text ("" for thinking) and why its response stopped, null where nothing says.
+type Block = { tool: string } | { text: string; stopReason: string | null };
+
+// One record's FIELDS, merged.
+type MatchedRecord = {
+  stop_reason?: string;
+  content?: [{ type: "text"; text: string } | { type: "tool_use"; name: string }];
 };
 
 export const register: Register = (on) => {
@@ -54,12 +70,14 @@ export const register: Register = (on) => {
     return started;
   });
 
-  // Each main-conversation response that ends with end_turn is an answer, as in the transcripts, while `turn.complete` carries only a turn's last: a Stop hook that sends a turn back to work leaves one before it.
+  // Each main-conversation response that ends with end_turn closes an answer, as in the transcripts, while `turn.complete` carries only a turn's last: a Stop hook that sends a turn back to work leaves one before it.
   on("turn.step", async function* ($, e, next) {
     const step = yield* next(e);
-    if (e.agentId !== undefined || step.stopReason !== "end_turn") return step;
-    (await (reading ??= readAnswers($))).answers.add(step.answer.trim());
-    $.ui.invalidate("ui.render");
+    if (e.agentId !== undefined) return step;
+    const { follow } = await (reading ??= readAnswers($));
+    follow({ text: step.answer, stopReason: step.stopReason });
+    for (const { name } of step.toolUses) follow({ tool: name });
+    if (step.stopReason === "end_turn") $.ui.invalidate("ui.render");
 
     return step;
   });
@@ -99,24 +117,23 @@ async function readAnswers($: EngineInterface): Promise<Reading> {
   const sessionId = await $.session.id();
   const prior = await priorTranscriptIds($, system, sessionId);
   const transcriptIds = [...(prior ?? []), sessionId];
-  // `$.fs.read` and `$.process.run` stop at 4 MiB, which a session's answer records alone can pass, so rg's matches stream in.
+  // `$.fs.read` and `$.process.run` stop at 4 MiB, which a session's matched fields alone can pass, so rg's matches stream in.
   const search = $.process.spawn({
     argv: [
       ...system.ripgrep.argv,
-      "--no-filename",
-      "--no-line-number",
-      "--fixed-strings",
+      "--only-matching",
+      "--line-number",
+      "--heading",
       ...transcriptIds.flatMap((id) => ["--glob", `${id}.jsonl`]),
-      // rg prints a final answer's whole record, line by line, since matching up to its newline would make rg load each transcript whole.
-      `"stop_reason":"end_turn"`,
+      ...FIELDS.flatMap((field) => ["--regexp", field]),
       `${system.home}/.claude/projects`,
     ],
     env: system.ripgrep.env,
   });
-  let records = "";
+  let output = "";
   let errors = "";
   for await (const { stream, text } of search) {
-    if (stream === "stdout") records += text;
+    if (stream === "stdout") output += text;
     else errors += text;
   }
   // rg exits 1 when nothing matches, as for a new session.
@@ -124,20 +141,75 @@ async function readAnswers($: EngineInterface): Promise<Reading> {
   if (code !== 0 && code !== 1) throw new Error(`answer-indicator: rg failed: ${errors}`);
 
   const answers = new Set<string>();
-  for (const line of records.split("\n")) {
-    if (line === "") continue;
-    let record: TranscriptRecord;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      // A record cut short, as one still being written or one a crash left, holds no answer to show.
-      continue;
-    }
-    if (record.type !== "assistant" || record.message.stop_reason !== "end_turn") continue;
-    for (const { text } of record.message.content) if (text !== undefined) answers.add(text.trim());
+  // Each transcript is followed apart, since rg finishes them in no set order.
+  for (const records of parseTranscripts(output)) {
+    const follow = followAnswers(answers);
+    for (const record of records) follow(blockOf(record));
   }
 
-  return { answers, isLinked: prior !== undefined };
+  return { answers, follow: followAnswers(answers), isLinked: prior !== undefined };
+}
+
+// Adds each turn's answer to `answers` as the turn ends: the text written after its last call that does work, so text leading into a widget counts, while text before a working call is a progress note.
+// Only responses that stopped to call tools or to end the turn write it; another stop, as an API error's notice or a response cut off, adds nothing.
+function followAnswers(answers: Set<string>): (block: Block) => void {
+  // Text written since the last working call.
+  let pending: string[] = [];
+
+  return (block) => {
+    if ("tool" in block) {
+      if (!PRESENTING_TOOLS.has(block.tool)) pending = [];
+      return;
+    }
+    if (block.stopReason !== "tool_use" && block.stopReason !== "end_turn") return;
+    const text = block.text.trim();
+    if (text !== "") pending.push(text);
+    if (block.stopReason === "tool_use") return;
+    for (const answer of pending) answers.add(answer);
+    pending = [];
+  };
+}
+
+// rg's output, a heading per transcript and then each match as LINE:FIELD, regrouped into each transcript's records in order: `/a.jsonl`, `7:"stop_reason":"end_turn"` → [[{ stop_reason: "end_turn" }]].
+function parseTranscripts(output: string): MatchedRecord[][] {
+  const transcripts: MatchedRecord[][] = [];
+  let records: MatchedRecord[] = [];
+  let record: MatchedRecord = {};
+  let recordLine = "";
+  for (const row of output.split("\n")) {
+    if (row === "") continue;
+    const colon = row.indexOf(":");
+    const line = row.slice(0, colon);
+    // A heading, on Windows a path with a colon of its own.
+    if (!/^\d+$/.test(line)) {
+      records = [];
+      recordLine = "";
+      transcripts.push(records);
+      continue;
+    }
+    if (line !== recordLine) {
+      record = {};
+      recordLine = line;
+      records.push(record);
+    }
+    Object.assign(record, parseField(row.slice(colon + 1)));
+  }
+
+  return transcripts;
+}
+
+// A field is its record's JSON cut off after one value, closed back into an object: `"content":[{"type":"text","text":"Hi"` → {"content":[{"type":"text","text":"Hi"}]}.
+// Each of FIELDS ends at its value's closing quote, so a record still being written, or one a crash cut short, yields only fields it holds whole.
+function parseField(field: string): MatchedRecord {
+  return JSON.parse(field.startsWith(`"stop_reason"`) ? `{${field}}` : `{${field}}]}`);
+}
+
+function blockOf(record: MatchedRecord): Block {
+  const [block] = record.content ?? [];
+
+  return block?.type === "tool_use"
+    ? { tool: block.name }
+    : { text: block?.text ?? "", stopReason: record.stop_reason ?? null };
 }
 
 // Answers are read from every transcript a session's rewinds left, not just the ones the desktop loads now, so a rail never depends on how far back its view reaches; only the app's session record names those transcripts.
